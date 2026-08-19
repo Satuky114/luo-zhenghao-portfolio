@@ -1,6 +1,11 @@
 """
-民大自动打卡 v15 - 可靠等待版
+民大自动打卡 v16 - 稳定版
 =============================
+v16 变更:
+- 修复"结果不清默认成功"误判:打卡结果 30s 无明确 toast 时,
+  不再盲目 return True, 而是 return False 并标记为"需人工确认"。
+  避免与 v15 同样性质的误报成功。
+
 v15 变更:
 - 重写 find_and_click_clock(): 4阶段等待机制
   Phase 1: 等 SPA 渲染（Page: 0 chars → 等 DOM 挂载，最多30s）
@@ -124,7 +129,6 @@ def find_and_click_clock(page):
         return True
 
     # Phase 2: Wait for queryPersonDetailInfo API — up to 3 minutes
-    # This API is the gatekeeper; the page is unusable until it returns
     for i in range(90):
         toast_visible = page.evaluate("""
             (function() {
@@ -147,7 +151,7 @@ def find_and_click_clock(page):
         page.screenshot(path="daka_error.png")
         return False
 
-    # ⌛ 最后防线：点击前确认仍在窗口内
+    # Last-line-of-defense: confirm window still open before clicking
     if not in_checkin_window():
         log(f"Window closed before click! {window_status()}")
         log("Aborting to avoid server rejection.")
@@ -203,9 +207,11 @@ def find_and_click_clock(page):
         if still_loading:
             log("Server still processing, waiting...")
 
-    log("Result unclear after 30s — assuming success (check manually)")
-    page.screenshot(path="daka_done.png")
-    return True
+    # v16: DO NOT assume success. Unclear result == failure needing manual check.
+    log("RESULT UNKNOWN after 30s — NOT counted as success (needs manual check)")
+    log("*** FAILURE: check-in result ambiguous, treat as MISSED ***")
+    page.screenshot(path="daka_unclear.png")
+    return False
 
 
 def do_checkin(headless=True, force=False):
@@ -234,7 +240,7 @@ def do_checkin(headless=True, force=False):
         log(f"WARNING: {window_status()} — API calls may fail (code 500).")
 
     log("=" * 60)
-    log(f"v15 - Starting check-in at {now.strftime('%Y-%m-%d %H:%M:%S')} BJT")
+    log(f"v16 - Starting check-in at {now.strftime('%Y-%m-%d %H:%M:%S')} BJT")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -294,7 +300,7 @@ def do_checkin(headless=True, force=False):
                 log("OAuth token processing (15s)...")
                 page.wait_for_timeout(15000)
 
-            # ⌛ Login+OAuth cost time — re-verify window before proceeding
+            # Login+OAuth cost time — re-verify window before proceeding
             if not force and not in_checkin_window():
                 log(f"Window closed after login! {window_status()}")
                 log("Aborting to avoid server rejection.")
@@ -328,7 +334,7 @@ def do_checkin(headless=True, force=False):
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="民大自动打卡 v15")
+    ap = argparse.ArgumentParser(description="民大自动打卡 v16")
     ap.add_argument("-m", "--manual", action="store_true", help="Non-headless, interactive")
     ap.add_argument("--show", action="store_true", help="Show browser window")
     ap.add_argument("--force", action="store_true", help="Skip time window check")
