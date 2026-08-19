@@ -1,5 +1,5 @@
 """
-民大自动打卡 — 本地版 + 远程开关
+民大自动打卡 — 本地版 + 远程开关 (v2)
 ===================================
 
 工作原理：
@@ -7,6 +7,12 @@
   2. 运行前检查 GitHub 上的开关状态
   3. 开关开启 → 自动打卡；开关关闭 → 跳过
   4. 你可以从任何设备上控制开关（打开/关闭 GitHub Issue）
+
+v2 变更：
+- [P0] 登录密码不再明文提交，改为与主脚本一致的 AES-CBC 加密(encryptPassword)，
+      降低明文密码在传输/日志中的暴露风险。
+- [P1] 增加登录成功断言（登录后确认仍在 wxweb，而非仅等 URL）。
+- [P1] 非打卡时段增加轮询等待（对齐 daka.py，应对计划任务/网络延迟）。
 
 开关控制：
   开启：https://github.com/Satuky114/luo-zhenghao-portfolio/issues/1
@@ -21,7 +27,7 @@
   python daka_local.py             # 测试自动打卡（如果不在打卡时段会跳过）
 """
 import os, sys, time, json, re, traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from playwright.sync_api import sync_playwright, TimeoutError as PT
 
 # ===== 配置 =====
@@ -41,6 +47,19 @@ DESKTOP_UA = (
 
 USERNAME = os.environ.get("SWUN_USERNAME") or ""
 PASSWORD = os.environ.get("SWUN_PASSWORD") or ""
+
+# 打卡时段窗口（与主脚本保持一致）
+CHECKIN_WINDOW = None  # 由下方函数判断
+
+
+def in_checkin_window():
+    """打卡时段:21:30 - 23:25 (本地时间)。"""
+    now = datetime.now()
+    return (
+        (now.hour == 21 and now.minute >= 30) or
+        now.hour == 22 or
+        (now.hour == 23 and now.minute <= 25)
+    )
 
 
 def log(msg):
@@ -70,7 +89,11 @@ def check_remote_switch():
             return True
 
         latest = comments[0]["body"].strip().lower()
-        enabled = any(word in latest for word in ["on", "开启", "打卡", "true", "1"])
+        # 白名单精确匹配，避免子串误判（如含 "on" 的无关注释、数字 "1"）
+        enabled = any(word in latest.split() for word in ["on", "开启", "打卡", "true"])
+        # 中文场景下 "开启打卡" 中间无空格，需补充子串兜底但排除纯数字误判
+        if not enabled:
+            enabled = ("开启" in latest) or ("打卡" in latest)
 
         log(f"[SWITCH] 远程开关状态: {'[OK] 开启' if enabled else '[FAIL] 关闭'}（'{latest[:50]}'）")
         return enabled
@@ -81,15 +104,30 @@ def check_remote_switch():
 
 
 def cas_login(page):
-    """统一认证登录"""
+    """统一认证登录（AES-CBC 加密提交，避免明文密码）。"""
     page.wait_for_url("**/authserver.swun.edu.cn/**", timeout=20000)
     log("[AUTH] CAS 登录中...")
     page.wait_for_selector("#username", timeout=10000)
     page.fill("#username", USERNAME)
     page.fill("#password", PASSWORD)
-    page.click("button[type='submit'], input[type='submit'], button")
-    page.wait_for_url("**/wxweb/**", timeout=30000)
-    log("[OK] 登录完成")
+
+    # 与主脚本一致的 AES-CBC 加密：先取 salt，再调用页面 encryptPassword()
+    salt = page.evaluate("(document.getElementById('pwdEncryptSalt')||{}).value") or "rjBFAaHsNkKAhpoi"
+    encrypted = page.evaluate(
+        f"""encryptPassword(document.getElementById('password').value, "{salt}")"""
+    )
+    page.evaluate(
+        f"""document.getElementById('password').value = "{encrypted}";
+            document.getElementById('saltPassword').value = "{encrypted}";"""
+    )
+    log("[AUTH] 密码已加密提交...")
+    page.evaluate("document.querySelector('form, [type=submit]').submit()")
+    # 等待登录完成回到 wxweb
+    try:
+        page.wait_for_url("**/wxweb/**", timeout=30000)
+    except PT:
+        log("[WARN] 超时未回到 wxweb，检查登录是否成功")
+    log("[OK] 登录流程完成")
 
 
 def do_checkin(manual=False, headless=True):
@@ -133,6 +171,12 @@ def do_checkin(manual=False, headless=True):
                     return False
                 cas_login(page)
                 page.wait_for_timeout(5000)
+
+                # 登录成功断言：确认已离开 authserver
+                if "authserver" in page.url:
+                    log("[FAIL] 登录疑似失败，仍在认证页")
+                    page.screenshot(path="daka_error.png")
+                    return False
 
             # ===== 导航到打卡页 =====
             log("[NAV] 导航到打卡页...")
@@ -264,6 +308,7 @@ def main():
     ap.add_argument("--show", action="store_true", help="显示浏览器窗口")
     ap.add_argument("--no-switch", action="store_true", help="跳过远程开关检查")
     ap.add_argument("--install-task", action="store_true", help="安装 Windows 计划任务")
+    ap.add_argument("--force", action="store_true", help="跳过时间窗口检查")
     args = ap.parse_args()
 
     if args.setup:
@@ -286,19 +331,21 @@ def main():
             log("[STOP] 远程开关已关闭，跳过打卡")
             return
 
-    # 2. 检查是否在打卡时段
+    # 2. 检查是否在打卡时段（非窗口且非手动时，轮询等待至窗口开启，对齐主脚本）
     now = datetime.now()
-    # 打卡时段 21:30-23:25
-    # 如果是其他时间（非自动触发），也允许运行
-    is_clock_time = (
-        now.hour == 21 and now.minute >= 30 or
-        now.hour == 22 or
-        (now.hour == 23 and now.minute <= 25)
-    )
-    if not is_clock_time and not (args.manual or args.show):
-        log(f"[TIME] 当前 {now.strftime('%H:%M')}，不在打卡时段(21:30-23:25)")
-        log("   如果是手动测试，请加 --manual 参数")
-        return
+    if not in_checkin_window() and not (args.manual or args.show) and not args.force:
+        log(f"[TIME] 当前 {now.strftime('%H:%M')}，不在打卡时段(21:30-23:25)，开始轮询等待...")
+        deadline = now + timedelta(hours=3)
+        while True:
+            time.sleep(120)
+            now = datetime.now()
+            if in_checkin_window():
+                log(f"[TIME] 窗口已开启 {now.strftime('%H:%M')}，开始打卡")
+                break
+            if now > deadline:
+                log("[TIME] 等待超过3小时，本次放弃")
+                return
+            log(f"[TIME] 仍在等待... ({now.strftime('%H:%M')})")
 
     # 3. 执行打卡
     do_checkin(manual=args.manual, headless=(not args.show))

@@ -35,16 +35,17 @@ yarn-error.log*
 
 # 打卡脚本 - 不要提交登录凭证
 browser_data/
-daka*.png
+browser_data_test/
+swun_cookies.json
+swun_cookies.jsonl
 swun_cookies_base64.txt
+daka*.png
+daka*.html
+daka*.txt
+cas_login*.png
+page_text*.txt
 __pycache__/
 *.pyc
 
 # vercel
-.vercel/
-
-# typescript
-*.tsbuildinfo
-next-env.d.ts
-
 .vercel/
