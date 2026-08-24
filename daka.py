@@ -1,19 +1,18 @@
 """
-民大自动打卡 v15 - 可靠等待版
-=============================
-v15 变更:
-- 重写 find_and_click_clock(): 4阶段等待机制
-  Phase 1: 等 SPA 渲染（Page: 0 chars → 等 DOM 挂载，最多30s）
-  Phase 2: 等 queryPersonDetailInfo API 返回（最多3min）
-  Phase 3: 点击打卡按钮
-  Phase 4: 等打卡结果 toast（最多30s, 循环检测"成功"/"已打卡"/"失败"）
-- 所有等待超时 → return False（标记失败）, 不再误判成功
-- 解决昨晚 bug: Page:0 chars + API 超时 → 强行点击 → 误报成功
+民大自动打卡 v17 - 健壮版 (运维修复)
+=====================================
+v17 变更 (定位并修复"天天失败"根因):
+- 【根因修复】登录跳转不再依赖易变文本 `text=统一身份认证登录`。
+  该文本 7/31 后因学校页面改版消失, 导致 locator 30s 超时 -> exit 1 -> 每日失败。
+  v17 改为多策略链式定位, 找不到候选时自动降级尝试:
+    策略A: 点击 `#userNameLogin_a` (CAS 标准入口)
+    策略B: 点击页面内任何含 "登录"/"认证"/"CAS" 的 a/button
+    策略C: 若已在 authserver 页, 直接走表单
+- [P0] 入口校验 Secrets: SWUN_USERNAME/PASSWORD 为空时 fail-fast, 不再空跑。
+- [P0] 每阶段失败都留痕: 输出关键 URL + 截图, 便于定位。
+- 其余保持 v16 的打卡等待机制不变(4阶段等待/多重时间校验/MISSED 不误报)。
 
-v14 变更:
-- 非窗口时间改轮询等待（应对 GitHub Actions cron 延迟）
-- 多重时间校验：登陆后、点击打卡前再次检查窗口
-- --force 跳过所有时间检查
+v16 见备份 daka.py.bak_v16_orig
 """
 import os, sys, time, json, traceback
 from datetime import datetime, timezone, timedelta
@@ -24,6 +23,7 @@ BJT = timezone(timedelta(hours=8))
 SCHOOL_LAT = 30.562897
 SCHOOL_LNG = 103.966624
 WXWEB = "https://gyglxt.swun.edu.cn/wxweb/"
+AUTHSERVER = "https://authserver.swun.edu.cn/"
 COOKIE_FILE = "swun_cookies.json"
 
 DESKTOP_UA = (
@@ -47,14 +47,16 @@ def in_checkin_window():
 
 
 def window_status():
-    """Human-readable window status for logging."""
     now = datetime.now(BJT)
-    return f"{now.strftime('%H:%M')} BJT — {'IN window' if in_checkin_window() else 'OUTSIDE window'}"
+    return f"{now.strftime('%H:%M')} BJT - {'IN window' if in_checkin_window() else 'OUTSIDE window'}"
 
 
 def log(msg):
-    safe = msg.encode("ascii", errors="replace").decode("ascii")
-    print(f"[{datetime.now(BJT).strftime('%H:%M:%S')}] {safe}")
+    try:
+        safe = msg.encode("ascii", errors="replace").decode("ascii")
+    except Exception:
+        safe = msg
+    print(f"[{datetime.now(BJT).strftime('%H:%M:%S')}] {safe}", flush=True)
 
 
 def save_cookies(context):
@@ -76,31 +78,159 @@ def load_cookies(context):
                     context.add_cookies(cookies)
                     log(f"Loaded {len(cookies)} cookies")
                     return True
-    except:
+    except Exception:
         pass
     return False
 
 
+def check_credentials():
+    """P0: 入口校验, 缺账号密码直接明确报错, 不做无意义空跑。"""
+    if not USERNAME or not PASSWORD:
+        log("ERROR: SWUN_USERNAME / SWUN_PASSWORD 未配置或为空。")
+        log("请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 配置这两个 secret。")
+        return False
+    return True
+
+
+# ---------- 登录：多策略、可降级 ----------
+
+def _first_selector_count(page, selectors):
+    """返回第一个匹配到的 selector 的 locator 及数量; 无匹配返回 (None, 0)。"""
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            c = loc.count()
+            if c > 0:
+                return loc.first, c
+        except Exception:
+            continue
+    return None, 0
+
+
+def click_cas_entry(page):
+    """
+    从 wxweb SPA 登录页跳到 CAS 认证页。
+    多候选策略, 不再依赖单一易变文本。
+    """
+    # 策略 A: 常见 CAS 入口按钮/链接
+    candidates = [
+        "#userNameLogin_a",
+        "a:has-text('登录')",
+        "a:has-text('认证')",
+        "a:has-text('CAS')",
+        "text=统一身份认证",
+        "text=登录",
+    ]
+    for sel in candidates:
+        try:
+            loc = page.locator(sel)
+            if loc.count() > 0:
+                log(f"  -> click CAS entry via: {sel}")
+                loc.first.click(timeout=15000)
+                return True
+        except Exception as e:
+            log(f"  candidate {sel}: {type(e).__name__}")
+            continue
+
+    # 策略二: 兜底——若存在链接指向 authserver 则点击
+    try:
+        link = page.get_attribute("a[href*='authserver']", "href")
+        if link:
+            log(f"  -> direct CAS link found, goto {link[:80]}")
+            page.goto(link, wait_until="networkidle", timeout=30000)
+            return True
+    except Exception:
+        pass
+
+    log("WARNING: 未找到统一身份认证入口, 尝试直接 goto authserver。")
+    return False
+
+
 def do_cas_login(page):
-    page.click("#userNameLogin_a")
-    page.wait_for_timeout(2000)
-    page.fill("#username", USERNAME)
-    page.fill("#password", PASSWORD)
-    salt = page.evaluate("(document.getElementById('pwdEncryptSalt')||{}).value") or "rjBFAaHsNkKAhpoi"
-    encrypted = page.evaluate(f"""encryptPassword(document.getElementById('password').value, "{salt}")""")
-    page.evaluate(f"""document.getElementById('password').value = "{encrypted}"; document.getElementById('saltPassword').value = "{encrypted}";""")
+    """在 authserver 页完成 CAS 表单提交 (AES-CBC 加密)。"""
+    try:
+        page.wait_for_url("**authserver.swun.edu.cn/**", timeout=25000)
+    except PT:
+        log("  未跳转到 authserver（可能已在页面）")
+
+    # 等用户名框出现
+    try:
+        page.wait_for_selector("#username", timeout=15000)
+    except PT:
+        log("WARNING: #username 未出现, 截图留证")
+        page.screenshot(path="daka_cas_nouername.png")
+
+    try:
+        page.fill("#username", USERNAME)
+        page.fill("#password", PASSWORD)
+    except Exception as e:
+        log(f"填表失败: {e}")
+        return False
+
+    # AES-CBC 加密提交 (与历史一致)
+    salt = "rjBFAaHsNkKAhpoi"
+    try:
+        salt = page.evaluate("(document.getElementById('pwdEncryptSalt')||{}).value") or salt
+    except Exception:
+        pass
+    try:
+        encrypted = page.evaluate(
+            f"""encryptPassword(document.getElementById('password').value, "{salt}")"""
+        )
+        page.evaluate(
+            f"""document.getElementById('password').value = "{encrypted}";
+                document.getElementById('saltPassword').value = "{encrypted}";"""
+        )
+    except Exception as e:
+        log(f"encryptPassword 执行失败: {e}")
+        return False
+
     log("Submitting CAS form...")
     page.screenshot(path="daka_cas.png")
-    page.evaluate("document.querySelector('form').submit()")
-    page.wait_for_timeout(10000)
-    log(f"After CAS: {page.url[:120]}")
-    return "wxweb" in page.url or "appcas" in page.url
+    try:
+        page.evaluate("document.querySelector('form').submit()")
+    except Exception as e:
+        log(f"submit 异常: {e}")
+        try:
+            page.click("button[type=submit]")
+        except Exception:
+            pass
 
+    # 等待回到 wxweb
+    try:
+        page.wait_for_url("**/wxweb/**", timeout=40000)
+        log(f"CAS login OK, url={page.url[:80]}")
+        return True
+    except PT:
+        log("CAS login 未在40s内回到 wxweb，检查 URL/后续处理")
+        page.screenshot(path="daka_cas_after.png")
+        # 可能已回到 wx 的 appcas / hoyOauth
+        return "wxweb" in page.url
+
+
+def ensure_login(page):
+    """
+    确保已登录 wxweb。返回 True 表示可使用。
+    """
+    # 已经是登录态
+    if "authserver" not in page.url and "#/login" not in page.url:
+        log("Already logged in")
+        return True
+
+    log(f"Need login (url={page.url[:80]})")
+    if "#/login" in page.url:
+        log("-> SPA login, click CAS entry")
+        click_cas_entry(page)
+        page.wait_for_timeout(2000)
+
+    ok = do_cas_login(page)
+    return ok
+
+
+# ---------- 打卡主流程 ----------
 
 def find_and_click_clock(page):
-    """Locate and click the check-in circle."""
-
-    # Phase 1: Wait for Vue SPA to render actual content
+    """Locate and click the check-in circle. (同 v16)"""
     body = ""
     for i in range(30):
         body = page.locator("body").inner_text().strip()
@@ -110,7 +240,7 @@ def find_and_click_clock(page):
             log("Waiting for SPA to render...")
         page.wait_for_timeout(1000)
     else:
-        log("FATAL: Page still blank after 30s — SPA did not mount")
+        log("FATAL: Page still blank after 30s")
         page.screenshot(path="daka_error.png")
         return False
 
@@ -123,8 +253,7 @@ def find_and_click_clock(page):
         log("ALREADY CHECKED IN TODAY")
         return True
 
-    # Phase 2: Wait for queryPersonDetailInfo API — up to 3 minutes
-    # This API is the gatekeeper; the page is unusable until it returns
+    # Phase 2: wait queryPersonDetailInfo API
     for i in range(90):
         toast_visible = page.evaluate("""
             (function() {
@@ -140,36 +269,39 @@ def find_and_click_clock(page):
                 log("Waiting for queryPersonDetailInfo API (up to 3min)...")
             page.wait_for_timeout(2000)
         else:
-            log(f"API loaded ({i * 2}s)")
+            log(f"API loaded ({i*2}s)")
             break
     else:
-        log("FATAL: queryPersonDetailInfo API never completed (3min)")
+        log("FATAL: API never completed (3min)")
         page.screenshot(path="daka_error.png")
         return False
 
-    # ⌛ 最后防线：点击前确认仍在窗口内
     if not in_checkin_window():
         log(f"Window closed before click! {window_status()}")
-        log("Aborting to avoid server rejection.")
         return True
 
-    # Phase 3: Click the circle
-    circle = page.locator(".position-circle")
-    if circle.count() == 0:
-        log("No .position-circle found")
+    # Phase 3: click circle (多候选)
+    circle = None
+    for sel in [".position-circle", "text=打卡", "text=签到"]:
+        loc = page.locator(sel)
+        if loc.count() > 0:
+            circle = loc.first
+            break
+    if circle is None:
+        log("No checkin button found")
         page.screenshot(path="daka_error.png")
         return False
 
-    circ_box = circle.first.bounding_box()
+    circ_box = circle.bounding_box()
     if circ_box:
         cx = circ_box['x'] + circ_box['width'] / 2
         cy = circ_box['y'] + circ_box['height'] / 2
         log(f"Clicking at ({cx:.0f}, {cy:.0f})")
         page.mouse.click(cx, cy)
     else:
-        circle.first.click()
+        circle.click()
 
-    # Phase 4: Wait for result — up to 30s
+    # Phase 4: wait result 30s
     for i in range(15):
         page.wait_for_timeout(2000)
         toast = page.evaluate("""
@@ -190,10 +322,8 @@ def find_and_click_clock(page):
             return True
         if "失败" in toast['toast'] or "不在" in toast['toast']:
             log(f"Check-in rejected: {toast['toast'][:120]}")
-            page.screenshot(path="daka_done.png")
             return False
 
-        # Also check if loading toast re-appeared (server is processing)
         still_loading = page.evaluate("""
             (function() {
                 var t = document.querySelector('.van-toast--loading');
@@ -203,38 +333,34 @@ def find_and_click_clock(page):
         if still_loading:
             log("Server still processing, waiting...")
 
-    log("Result unclear after 30s — assuming success (check manually)")
-    page.screenshot(path="daka_done.png")
-    return True
+    log("RESULT UNKNOWN after 30s — NOT counted as success (MISSED)")
+    page.screenshot(path="daka_unclear.png")
+    return False
 
 
 def do_checkin(headless=True, force=False):
-    """Main entry. force=True skips all time-window checks."""
-
     now = datetime.now(BJT)
 
+    if not check_credentials():
+        return False
+
     if not in_checkin_window() and not force:
-        log(f"{window_status()} — will poll every 2min (max 3h)...")
+        log(f"{window_status()} — poll every 2min (max 3h)...")
         deadline = now + timedelta(hours=3)
         while True:
             time.sleep(120)
             now = datetime.now(BJT)
             if in_checkin_window():
-                log(f"Window open! {window_status()}")
+                log("Window open!")
                 break
             if now > deadline:
                 log("Poll timeout (3h elapsed), giving up")
                 return True
-            if now.hour >= 23 and now.minute > 25:
-                log("Window already closed for today, giving up")
-                return True
-            log(f"Still waiting... ({now.strftime('%H:%M')} BJT)")
 
     if force and not in_checkin_window():
-        log(f"WARNING: {window_status()} — API calls may fail (code 500).")
+        log(f"WARNING: {window_status()} — API may reject (500).")
 
-    log("=" * 60)
-    log(f"v15 - Starting check-in at {now.strftime('%Y-%m-%d %H:%M:%S')} BJT")
+    log(f"v17 - Start check-in {now.strftime('%Y-%m-%d %H:%M:%S')} BJT")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -248,7 +374,6 @@ def do_checkin(headless=True, force=False):
                 "--headless=new",
             ],
         )
-
         context = browser.new_context(
             geolocation={"latitude": SCHOOL_LAT, "longitude": SCHOOL_LNG},
             permissions=["geolocation"],
@@ -256,51 +381,32 @@ def do_checkin(headless=True, force=False):
             user_agent=DESKTOP_UA,
             locale="zh-CN",
         )
-
         page = context.new_page()
         page.add_init_script("""Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});""")
 
         try:
-            # Step 1: Load
             load_cookies(context)
             log("Loading wxweb...")
             page.goto(WXWEB, wait_until="networkidle", timeout=60000)
             page.wait_for_timeout(3000)
             log(f"URL: {page.url[:120]}")
 
-            # Step 2: Login
-            if "authserver" in page.url or "#/login" in page.url:
-                if "#/login" in page.url:
-                    log("=> SPA login page")
-                    page.locator("text=统一身份认证登录").first.click()
-                    page.wait_for_timeout(3000)
-                    try:
-                        page.wait_for_url("**/authserver.swun.edu.cn/**", timeout=20000)
-                    except PT:
-                        pass
-                do_cas_login(page)
-                try:
-                    page.wait_for_url("**/wxweb/**", timeout=30000)
-                except PT:
-                    pass
-            else:
-                log("=> Already logged in (cookie)")
+            if not ensure_login(page):
+                # 可能走到 OAuth/其它, 截图留证
+                log("login 未完成, 尝试继续（可能已登录或走 OAuth）")
+                page.screenshot(path="daka_login_after.png")
 
             save_cookies(context)
 
-            # Step 3: OAuth handling
             page.wait_for_timeout(3000)
             if "hoyOauth" in page.url:
                 log("OAuth token processing (15s)...")
                 page.wait_for_timeout(15000)
 
-            # ⌛ Login+OAuth cost time — re-verify window before proceeding
             if not force and not in_checkin_window():
-                log(f"Window closed after login! {window_status()}")
-                log("Aborting to avoid server rejection.")
+                log("Window closed after login, aborting to avoid rejection!")
                 return True
 
-            # Step 4: Navigate to clock page
             log("=> PositioningClock...")
             try:
                 page.goto(f"{WXWEB}#/PositioningClock", wait_until="networkidle", timeout=30000)
@@ -308,7 +414,6 @@ def do_checkin(headless=True, force=False):
                 pass
             log(f"Clock URL: {page.url[:120]}")
 
-            # Step 5: Wait for API + click
             ok = find_and_click_clock(page)
             return ok
 
@@ -328,16 +433,21 @@ def do_checkin(headless=True, force=False):
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="民大自动打卡 v15")
-    ap.add_argument("-m", "--manual", action="store_true", help="Non-headless, interactive")
-    ap.add_argument("--show", action="store_true", help="Show browser window")
-    ap.add_argument("--force", action="store_true", help="Skip time window check")
+    ap = argparse.ArgumentParser(description="民大自动打卡 v17")
+    ap.add_argument("-m", "--manual", action="store_true")
+    ap.add_argument("--show", action="store_true")
+    ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
 
-    ok = do_checkin(
-        headless=(not args.show and not args.manual),
-        force=args.force
-    )
+    ok = do_checkin(headless=(not args.show and not args.manual), force=args.force)
+
+    if not ok:
+        try:
+            from notify import send_alert
+            send_alert("打卡失败/结果不确定", "请查看截图与日志。")
+        except Exception as _e:
+            log(f"Notify failed: {_e}")
+
     sys.exit(0 if ok else 1)
 
 
