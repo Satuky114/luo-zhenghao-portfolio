@@ -52,11 +52,8 @@ def window_status():
 
 
 def log(msg):
-    try:
-        safe = msg.encode("ascii", errors="replace").decode("ascii")
-    except Exception:
-        safe = msg
-    print(f"[{datetime.now(BJT).strftime('%H:%M:%S')}] {safe}", flush=True)
+    # Actions runner 为 UTF-8, 保留中文日志更利于排查（不再 ascii 转码丢弃中文）
+    print(f"[{datetime.now(BJT).strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def save_cookies(context):
@@ -94,19 +91,6 @@ def check_credentials():
 
 # ---------- 登录：多策略、可降级 ----------
 
-def _first_selector_count(page, selectors):
-    """返回第一个匹配到的 selector 的 locator 及数量; 无匹配返回 (None, 0)。"""
-    for sel in selectors:
-        try:
-            loc = page.locator(sel)
-            c = loc.count()
-            if c > 0:
-                return loc.first, c
-        except Exception:
-            continue
-    return None, 0
-
-
 def click_cas_entry(page):
     """
     从 wxweb SPA 登录页跳到 CAS 认证页。
@@ -137,7 +121,7 @@ def click_cas_entry(page):
         link = page.get_attribute("a[href*='authserver']", "href")
         if link:
             log(f"  -> direct CAS link found, goto {link[:80]}")
-            page.goto(link, wait_until="networkidle", timeout=30000)
+            page.goto(link, wait_until="domcontentloaded", timeout=30000)
             return True
     except Exception:
         pass
@@ -196,16 +180,40 @@ def do_cas_login(page):
         except Exception:
             pass
 
-    # 等待回到 wxweb
-    try:
-        page.wait_for_url("**/wxweb/**", timeout=40000)
-        log(f"CAS login OK, url={page.url[:80]}")
-        return True
-    except PT:
-        log("CAS login 未在40s内回到 wxweb，检查 URL/后续处理")
+    # 等待回到 wxweb（含停滞诊断）
+    cover_wait = 40
+    for _ in range(cover_wait):
+        try:
+            page.wait_for_url("**/wxweb/**", timeout=2000)
+            log(f"CAS login OK, url={page.url[:80]}")
+            return True
+        except PT:
+            pass
+        # 停滞探测：curl 学校若加入滑块/验证码/二次校验, 这里能指明
+        cur = page.url
+        if "authserver" in cur:
+            # 探测滑块/验证码/错误提示等已知现象
+            hint = page.evaluate("""
+                (function() {
+                    var t = [];
+                    var slides = document.querySelectorAll('.yidun_slider, .captcha, #captcha, .verify, .geetest_slider');
+                    if (slides.length) t.push('CAPTCHA/SLIDER');
+                    var pan = document.querySelector('#showTip, .login-tip, .message-error, .errors');
+                    if (pan) t.push('ERR:'+String(pan.textContent||'').trim().slice(0,40));
+                    var mec = document.querySelector('.error-message, .el-message--error, .ant-message-error');
+                    if (mec) t.push('MSG:'+String(mec.textContent||'').trim().slice(0,40));
+                    return t.join(' | ');
+                })()
+            """)
+            if hint:
+                log(f"[停滞探测] authserver 页面出现: {hint}")
+                page.screenshot(path="daka_cas_stuck.png")
+                break
+    else:
+        log("CAS login 未在40s内回到 wxweb，检查截图/后续处理")
         page.screenshot(path="daka_cas_after.png")
-        # 可能已回到 wx 的 appcas / hoyOauth
-        return "wxweb" in page.url
+    # 可能已回到 wx 的 appcas / hoyOauth
+    return "wxweb" in page.url
 
 
 def ensure_login(page):
@@ -277,8 +285,9 @@ def find_and_click_clock(page):
         return False
 
     if not in_checkin_window():
-        log(f"Window closed before click! {window_status()}")
-        return True
+        # 窗口已关闭但未完成打卡 → 必须返回 False, 避免把"没打卡"误报成成功
+        log(f"Window closed before click! {window_status()} (NOT checked in)")
+        return False
 
     # Phase 3: click circle (多候选)
     circle = None
@@ -387,8 +396,8 @@ def do_checkin(headless=True, force=False):
         try:
             load_cookies(context)
             log("Loading wxweb...")
-            page.goto(WXWEB, wait_until="networkidle", timeout=60000)
-            page.wait_for_timeout(3000)
+            page.goto(WXWEB, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(5000)
             log(f"URL: {page.url[:120]}")
 
             if not ensure_login(page):
@@ -409,7 +418,7 @@ def do_checkin(headless=True, force=False):
 
             log("=> PositioningClock...")
             try:
-                page.goto(f"{WXWEB}#/PositioningClock", wait_until="networkidle", timeout=30000)
+                page.goto(f"{WXWEB}#/PositioningClock", wait_until="domcontentloaded", timeout=30000)
             except PT:
                 pass
             log(f"Clock URL: {page.url[:120]}")
